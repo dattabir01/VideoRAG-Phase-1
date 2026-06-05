@@ -1,0 +1,141 @@
+# Cloud Build Configuration for VideoRAG Phase-1
+# Triggered on push to main branch
+
+substitutions:
+  _ENVIRONMENT: dev
+  _REGION: us-central1
+
+steps:
+  # Step 1: Run tests
+  - name: 'python:3.11'
+    id: 'run-tests'
+    entrypoint: 'bash'
+    args:
+      - '-c'
+      - |
+        pip install pytest pytest-cov
+        pip install -r src/services/api_gateway/requirements.txt
+        # Run tests if they exist
+        if [ -d "tests" ]; then
+          pytest tests/ -v --cov=src
+        else
+          echo "No tests found, skipping..."
+        fi
+  
+  # Step 2: Build API Gateway container image
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'build-api-gateway'
+    args:
+      - 'build'
+      - '-t'
+      - '${_REGION}-docker.pkg.dev/$PROJECT_ID/videorag-containers-${_ENVIRONMENT}/api-gateway:$SHORT_SHA'
+      - '-t'
+      - '${_REGION}-docker.pkg.dev/$PROJECT_ID/videorag-containers-${_ENVIRONMENT}/api-gateway:latest'
+      - '-f'
+      - 'src/services/api_gateway/Dockerfile'
+      - '.'
+    waitFor: ['run-tests']
+  
+  # Step 3: Push API Gateway image to Artifact Registry
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'push-api-gateway'
+    args:
+      - 'push'
+      - '--all-tags'
+      - '${_REGION}-docker.pkg.dev/$PROJECT_ID/videorag-containers-${_ENVIRONMENT}/api-gateway'
+    waitFor: ['build-api-gateway']
+  
+  # Step 4: Package and upload Cloud Functions
+  - name: 'gcr.io/cloud-builders/gsutil'
+    id: 'upload-text-processor'
+    entrypoint: 'bash'
+    args:
+      - '-c'
+      - |
+        cd src/functions/text_processor
+        zip -r /workspace/text_processor.zip . -x "*.pyc" "__pycache__/*"
+        gsutil cp /workspace/text_processor.zip gs://$PROJECT_ID-function-deployments/functions/text_processor/source.zip
+    waitFor: ['run-tests']
+  
+  - name: 'gcr.io/cloud-builders/gsutil'
+    id: 'upload-embedding-generator'
+    entrypoint: 'bash'
+    args:
+      - '-c'
+      - |
+        cd src/functions/embedding_generator
+        zip -r /workspace/embedding_generator.zip . -x "*.pyc" "__pycache__/*"
+        gsutil cp /workspace/embedding_generator.zip gs://$PROJECT_ID-function-deployments/functions/embedding_generator/source.zip
+    waitFor: ['run-tests']
+  
+  # Step 5: Deploy to Cloud Run
+  - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
+    id: 'deploy-api-gateway'
+    entrypoint: 'gcloud'
+    args:
+      - 'run'
+      - 'deploy'
+      - 'videorag-api-${_ENVIRONMENT}'
+      - '--image=${_REGION}-docker.pkg.dev/$PROJECT_ID/videorag-containers-${_ENVIRONMENT}/api-gateway:$SHORT_SHA'
+      - '--platform=managed'
+      - '--region=${_REGION}'
+      - '--allow-unauthenticated'
+      - '--memory=8Gi'
+      - '--cpu=4'
+      - '--min-instances=0'
+      - '--max-instances=100'
+      - '--timeout=300s'
+      - '--set-env-vars=PROJECT_ID=$PROJECT_ID,REGION=${_REGION},ENVIRONMENT=${_ENVIRONMENT}'
+    waitFor: ['push-api-gateway']
+  
+  # Step 6: Update Cloud Functions
+  - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
+    id: 'update-text-processor'
+    entrypoint: 'gcloud'
+    args:
+      - 'functions'
+      - 'deploy'
+      - 'videorag-text-processor-${_ENVIRONMENT}'
+      - '--gen2'
+      - '--runtime=python311'
+      - '--region=${_REGION}'
+      - '--source=gs://$PROJECT_ID-function-deployments/functions/text_processor/source.zip'
+      - '--entry-point=process_text_document'
+      - '--trigger-event-filters=type=google.cloud.storage.object.v1.finalized'
+      - '--trigger-event-filters=bucket=$PROJECT_ID-videorag-documents-${_ENVIRONMENT}'
+      - '--memory=2Gi'
+      - '--timeout=540s'
+      - '--set-env-vars=PROJECT_ID=$PROJECT_ID,REGION=${_REGION},ENVIRONMENT=${_ENVIRONMENT}'
+      - '--max-instances=50'
+    waitFor: ['upload-text-processor']
+  
+  - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
+    id: 'update-embedding-generator'
+    entrypoint: 'gcloud'
+    args:
+      - 'functions'
+      - 'deploy'
+      - 'videorag-embedding-generator-${_ENVIRONMENT}'
+      - '--gen2'
+      - '--runtime=python311'
+      - '--region=${_REGION}'
+      - '--source=gs://$PROJECT_ID-function-deployments/functions/embedding_generator/source.zip'
+      - '--entry-point=generate_embeddings'
+      - '--trigger-topic=videorag-embedding-generation-${_ENVIRONMENT}'
+      - '--memory=4Gi'
+      - '--timeout=540s'
+      - '--set-env-vars=PROJECT_ID=$PROJECT_ID,REGION=${_REGION},ENVIRONMENT=${_ENVIRONMENT}'
+      - '--max-instances=50'
+    waitFor: ['upload-embedding-generator']
+
+# Build images
+images:
+  - '${_REGION}-docker.pkg.dev/$PROJECT_ID/videorag-containers-${_ENVIRONMENT}/api-gateway:$SHORT_SHA'
+  - '${_REGION}-docker.pkg.dev/$PROJECT_ID/videorag-containers-${_ENVIRONMENT}/api-gateway:latest'
+
+# Build options
+options:
+  logging: CLOUD_LOGGING_ONLY
+  machineType: 'N1_HIGHCPU_8'
+
+timeout: '1800s'

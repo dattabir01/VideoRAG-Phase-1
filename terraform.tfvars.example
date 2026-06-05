@@ -1,0 +1,5 @@
+# Development Environment Configuration
+# Copy this file to terraform.tfvars and update with your values
+
+project_id = "your-gcp-project-id"
+region     = "us-central1"
